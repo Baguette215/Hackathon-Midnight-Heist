@@ -1,0 +1,87 @@
+// Vault Run — hidden trap verification for Midnight Preview (Compact 0.31.1).
+pragma language_version 0.23;
+import CompactStandardLibrary;
+
+export enum GuardState { ARMING, ARMED }
+export enum TurnState { ROBBER_MOVE, GUARD_RESOLVE, COMPLETE }
+export enum Resolution { CLEAR, TRAP }
+export enum Result { IN_PROGRESS, GUARD_WINS, ROBBER_WINS }
+
+export ledger guard: Bytes<32>;
+export ledger robber: Bytes<32>;
+export ledger guardState: GuardState;
+export ledger turn: TurnState;
+export ledger traps: Set<Bytes<32>>;
+export ledger visited: Set<Uint<8>>;
+export ledger currentCell: Uint<8>;
+export ledger pendingCell: Uint<8>;
+export ledger latestResolution: Resolution;
+export ledger result: Result;
+
+witness localSetTraps(_x1: Uint<8>, _x2: Uint<8>, _x3: Uint<8>, _x4: Uint<8>, _x5: Uint<8>): GuardState;
+witness localCheckTrap(cell: Uint<8>): Resolution;
+witness localSk(): Bytes<32>;
+
+constructor(_x1: Uint<8>, _x2: Uint<8>, _x3: Uint<8>, _x4: Uint<8>, _x5: Uint<8>) {
+    assert(validTrap(_x1) && validTrap(_x2) && validTrap(_x3) && validTrap(_x4) && validTrap(_x5), "Traps must be within the vault perimeter");
+    assert(allDifferent(_x1, _x2, _x3, _x4, _x5), "Trap positions must be distinct");
+    const sk = localSk();
+    guard = disclose(getDappPubKey(sk));
+    traps.insert(commitCell(_x1, sk)); traps.insert(commitCell(_x2, sk)); traps.insert(commitCell(_x3, sk)); traps.insert(commitCell(_x4, sk)); traps.insert(commitCell(_x5, sk));
+    assert(localSetTraps(_x1, _x2, _x3, _x4, _x5) == GuardState.ARMED, "The guard must save their private trap layout");
+    guardState = GuardState.ARMING;
+    result = Result.IN_PROGRESS;
+}
+
+export circuit beginRun(): [] {
+    assert(guardState == GuardState.ARMING, "A robber has already joined this run");
+    const pubKey = disclose(getDappPubKey(localSk()));
+    assert(pubKey != guard, "The guard cannot be the robber");
+    robber = pubKey;
+    guardState = GuardState.ARMED;
+    currentCell = 1;
+    visited.insert(1);
+    turn = TurnState.ROBBER_MOVE;
+}
+
+export circuit advance(cell: Uint<8>): [] {
+    assertCaller(robber);
+    const publicCell = disclose(cell);
+    assert(guardState == GuardState.ARMED, "Waiting for the robber to join");
+    assert(turn == TurnState.ROBBER_MOVE, "It is not the robber's turn");
+    assert(result == Result.IN_PROGRESS, "The run is already over");
+    assert(validCell(publicCell), "Move is outside the 6 by 6 vault");
+    assert(!visited.member(publicCell), "The robber cannot revisit a tile");
+    assert(isAdjacent(currentCell, publicCell), "The robber may advance one square at a time");
+    pendingCell = publicCell;
+    visited.insert(pendingCell);
+    turn = TurnState.GUARD_RESOLVE;
+}
+
+export circuit resolveStep(): [] {
+    assertCaller(guard);
+    assert(turn == TurnState.GUARD_RESOLVE, "There is no pending robber move");
+    const sk = localSk();
+    const expected = traps.member(commitCell(pendingCell, sk)) ? Resolution.TRAP : Resolution.CLEAR;
+    const reported = localCheckTrap(pendingCell);
+    assert(reported == expected, "The reported trap result does not match the committed layout");
+    const publicResolution = disclose(reported);
+    latestResolution = publicResolution;
+    if (publicResolution == Resolution.TRAP) { result = Result.GUARD_WINS; turn = TurnState.COMPLETE; }
+    else if (pendingCell == 36) { currentCell = pendingCell; result = Result.ROBBER_WINS; turn = TurnState.COMPLETE; }
+    else { currentCell = pendingCell; turn = TurnState.ROBBER_MOVE; }
+}
+
+circuit assertCaller(expected: Bytes<32>): [] { assert(disclose(getDappPubKey(localSk())) == expected, "Only the active player may call this circuit"); }
+circuit validCell(cell: Uint<8>): Boolean { return cell > 0 && cell <= 36; }
+circuit validTrap(cell: Uint<8>): Boolean { return validCell(cell) && cell != 1 && cell != 36; }
+circuit allDifferent(a: Uint<8>, b: Uint<8>, c: Uint<8>, d: Uint<8>, e: Uint<8>): Boolean { return a != b && a != c && a != d && a != e && b != c && b != d && b != e && c != d && c != e && d != e; }
+circuit isAdjacent(source: Uint<8>, target: Uint<8>): Boolean {
+    const vertical = source + 6 == target || target + 6 == source;
+    const sourceAtRowEnd = source == 6 || source == 12 || source == 18 || source == 24 || source == 30 || source == 36;
+    const targetAtRowEnd = target == 6 || target == 12 || target == 18 || target == 24 || target == 30 || target == 36;
+    const horizontal = (source + 1 == target && !sourceAtRowEnd) || (target + 1 == source && !targetAtRowEnd);
+    return vertical || horizontal;
+}
+circuit commitCell(cell: Uint<8>, sk: Bytes<32>): Bytes<32> { return disclose(persistentHash<Vector<2, Bytes<32>>>([cell as Bytes<32>, sk])); }
+circuit getDappPubKey(sk: Bytes<32>): Bytes<32> { return persistentHash<Vector<2, Bytes<32>>>([pad(32, "vault-run:pk:"), sk]); }
